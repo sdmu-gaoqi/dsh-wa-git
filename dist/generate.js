@@ -158,34 +158,34 @@ export async function generateCommitMessage(ctx, cwd, sessionId) {
     const messages = [
         { role: 'user', content: [{ type: 'text', text: buildUserPrompt(files, patch, staged, examples) }] },
     ];
-    const baseOptions = {
-        messages,
-        system: SYSTEM_PROMPT,
-        maxTokens: MAX_TOKENS,
-    };
-    if (route.reasoningEffort !== undefined)
-        baseOptions.reasoningEffort = route.reasoningEffort;
+    let options;
     let stream;
     if (typeof llm.prepareCall === 'function') {
         let call;
         try {
             // prepareCall resolves the route and validates credentials, so the
             // "no API key" / "no adapter" failures surface HERE, not in the stream.
-            call = await llm.prepareCall({ provider: route.provider, model: route.model, maxTokens: MAX_TOKENS }, undefined);
+            call = await prepareWithRoute(llm, route);
         }
         catch (error) {
             const raw = error instanceof Error ? error.message : String(error);
             throw new GitError(`生成提交消息失败：${friendlyFailure(raw, route)}`, 502);
         }
-        const prepared = call.config;
         stream = call.stream;
-        delete baseOptions.maxTokens;
-        Object.assign(baseOptions, prepared);
+        // The runtime rejects a dispatch whose call-config fields differ from the
+        // prepared ones, so the request is built FROM that config, never merged into it.
+        options = { messages, system: SYSTEM_PROMPT, ...call.config };
     }
     else if (typeof llm.stream === 'function') {
         stream = llm.stream;
-        baseOptions.provider = route.provider;
-        baseOptions.model = route.model;
+        options = {
+            messages,
+            system: SYSTEM_PROMPT,
+            provider: route.provider,
+            model: route.model,
+            maxTokens: MAX_TOKENS,
+            ...route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort },
+        };
     }
     else {
         throw new GitError('模型服务不提供 stream()', 503);
@@ -193,7 +193,7 @@ export async function generateCommitMessage(ctx, cwd, sessionId) {
     let text = '';
     let failure = '';
     try {
-        for await (const chunk of stream(baseOptions)) {
+        for await (const chunk of stream(options)) {
             switch (chunk.type) {
                 case 'text-delta':
                     if (typeof chunk.text === 'string')
@@ -228,6 +228,30 @@ export async function generateCommitMessage(ctx, cwd, sessionId) {
     // subject still carries a Conventional Commits type so history stays uniform.
     const message = ensureConventional(cleaned, examples);
     return { message, provider: route.provider, model: route.model };
+}
+/**
+ * Prepare the call under the route's exact model. An effort the adapter does not
+ * advertise is refused, and the model's own default still works, so retry once.
+ */
+async function prepareWithRoute(llm, route) {
+    if (llm.prepareCall === undefined)
+        throw new GitError('模型服务不提供 prepareCall()', 503);
+    const config = {
+        provider: route.provider,
+        model: route.model,
+        maxTokens: MAX_TOKENS,
+    };
+    if (route.reasoningEffort === undefined)
+        return await llm.prepareCall(config, undefined);
+    try {
+        return await llm.prepareCall({ ...config, reasoningEffort: route.reasoningEffort }, undefined);
+    }
+    catch (error) {
+        const raw = error instanceof Error ? error.message : String(error);
+        if (!/reasoning effort/i.test(raw))
+            throw error;
+        return await llm.prepareCall(config, undefined);
+    }
 }
 function describeFinishError(reason) {
     const detail = reason.failure?.message ?? reason.message;

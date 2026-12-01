@@ -193,15 +193,7 @@ export async function generateCommitMessage(
   }
   const examples = await recentSubjects(cwd)
 
-  const llm = ctx.get('llm') as
-    | {
-        prepareCall?: (
-          config: { provider: string; model: string; maxTokens?: number; reasoningEffort?: string },
-          signal?: AbortSignal,
-        ) => Promise<{ config: Record<string, unknown>; stream: (options: Record<string, unknown>) => AsyncIterable<LlmChunk> }>
-        stream?: (options: Record<string, unknown>) => AsyncIterable<LlmChunk>
-      }
-    | undefined
+  const llm = ctx.get('llm') as LlmService | undefined
   if (llm === undefined) {
     throw new GitError('当前 profile 没有挂载模型服务（llm）', 503)
   }
@@ -212,35 +204,33 @@ export async function generateCommitMessage(
   const messages = [
     { role: 'user', content: [{ type: 'text', text: buildUserPrompt(files, patch, staged, examples) }] },
   ]
-  const baseOptions: Record<string, unknown> = {
-    messages,
-    system: SYSTEM_PROMPT,
-    maxTokens: MAX_TOKENS,
-  }
-  if (route.reasoningEffort !== undefined) baseOptions.reasoningEffort = route.reasoningEffort
 
+  let options: Record<string, unknown>
   let stream: (options: Record<string, unknown>) => AsyncIterable<LlmChunk>
   if (typeof llm.prepareCall === 'function') {
-    let call: { config: Record<string, unknown>; stream: (options: Record<string, unknown>) => AsyncIterable<LlmChunk> }
+    let call: PreparedCall
     try {
       // prepareCall resolves the route and validates credentials, so the
       // "no API key" / "no adapter" failures surface HERE, not in the stream.
-      call = await llm.prepareCall(
-        { provider: route.provider, model: route.model, maxTokens: MAX_TOKENS },
-        undefined,
-      )
+      call = await prepareWithRoute(llm, route)
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error)
       throw new GitError(`生成提交消息失败：${friendlyFailure(raw, route)}`, 502)
     }
-    const prepared = call.config
     stream = call.stream
-    delete baseOptions.maxTokens
-    Object.assign(baseOptions, prepared)
+    // The runtime rejects a dispatch whose call-config fields differ from the
+    // prepared ones, so the request is built FROM that config, never merged into it.
+    options = { messages, system: SYSTEM_PROMPT, ...call.config }
   } else if (typeof llm.stream === 'function') {
     stream = llm.stream
-    baseOptions.provider = route.provider
-    baseOptions.model = route.model
+    options = {
+      messages,
+      system: SYSTEM_PROMPT,
+      provider: route.provider,
+      model: route.model,
+      maxTokens: MAX_TOKENS,
+      ...route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort },
+    }
   } else {
     throw new GitError('模型服务不提供 stream()', 503)
   }
@@ -248,7 +238,7 @@ export async function generateCommitMessage(
   let text = ''
   let failure = ''
   try {
-    for await (const chunk of stream(baseOptions)) {
+    for await (const chunk of stream(options)) {
       switch (chunk.type) {
         case 'text-delta':
           if (typeof chunk.text === 'string') text += chunk.text
@@ -297,6 +287,38 @@ interface LlmChunk {
     type?: string
     message?: string
     failure?: { message?: string; code?: string }
+  }
+}
+
+interface PreparedCall {
+  /** Detached, frozen call config: the only accepted source of the route fields. */
+  config: Record<string, unknown>
+  stream: (options: Record<string, unknown>) => AsyncIterable<LlmChunk>
+}
+
+interface LlmService {
+  prepareCall?: (config: ModelRoute & { maxTokens?: number }, signal?: AbortSignal) => Promise<PreparedCall>
+  stream?: (options: Record<string, unknown>) => AsyncIterable<LlmChunk>
+}
+
+/**
+ * Prepare the call under the route's exact model. An effort the adapter does not
+ * advertise is refused, and the model's own default still works, so retry once.
+ */
+async function prepareWithRoute(llm: LlmService, route: ModelRoute): Promise<PreparedCall> {
+  if (llm.prepareCall === undefined) throw new GitError('模型服务不提供 prepareCall()', 503)
+  const config: ModelRoute & { maxTokens?: number } = {
+    provider: route.provider,
+    model: route.model,
+    maxTokens: MAX_TOKENS,
+  }
+  if (route.reasoningEffort === undefined) return await llm.prepareCall(config, undefined)
+  try {
+    return await llm.prepareCall({ ...config, reasoningEffort: route.reasoningEffort }, undefined)
+  } catch (error) {
+    const raw = error instanceof Error ? error.message : String(error)
+    if (!/reasoning effort/i.test(raw)) throw error
+    return await llm.prepareCall(config, undefined)
   }
 }
 
