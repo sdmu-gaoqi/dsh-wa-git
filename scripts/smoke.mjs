@@ -745,6 +745,50 @@ async function testHost() {
   assert.match(genFail.json.error, /rate limited/)
   ok('流内失败会带上提供方原始错误')
 
+  // A transient connection error on the first stream is retried and succeeds.
+  const connCalls = []
+  ctx.get = ((original) => (name) => {
+    if (name !== 'llm') return original(name)
+    return {
+      stream: async function* (options) {
+        connCalls.push(options)
+        if (connCalls.length === 1) throw new Error('dsh-opencode-go/muse-ember-1.1-free: Connection error.')
+        yield { type: 'text-delta', text: 'chore: 连接抖动后重试成功' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }
+  })(ctx.get)
+  const genConn = await callRoute(route.handler, {
+    method: 'POST',
+    url: '/wagq-git/api/generate-message',
+    body: { cwd: dir, sessionId: 'session-1' },
+  })
+  assert.equal(genConn.status, 200, genConn.text)
+  assert.equal(genConn.json.message, 'chore: 连接抖动后重试成功')
+  assert.equal(connCalls.length, 2, 'transient connection error is retried once')
+  ok('瞬时连接错误自动重试并成功')
+
+  // If the connection keeps failing, the error says so in plain words.
+  const connFailCalls = []
+  ctx.get = ((original) => (name) => {
+    if (name !== 'llm') return original(name)
+    return {
+      stream: async function* (options) {
+        connFailCalls.push(options)
+        yield { type: 'finish', reason: { kind: 'error', failure: { message: 'Connection error.' } } }
+      },
+    }
+  })(ctx.get)
+  const genConnFail = await callRoute(route.handler, {
+    method: 'POST',
+    url: '/wagq-git/api/generate-message',
+    body: { cwd: dir, sessionId: 'session-1' },
+  })
+  assert.equal(genConnFail.status, 502, genConnFail.text)
+  assert.equal(connFailCalls.length, 2, 'one retry before giving up')
+  assert.match(genConnFail.json.error, /连接模型服务失败/)
+  ok('持续连接失败重试一次后给出明确提示')
+
   git('reset', '-q', '--hard', 'HEAD')
 
   /* ---- conflict resolution ---- */

@@ -164,13 +164,34 @@ export async function generateCommitMessage(ctx, cwd, sessionId) {
         { role: 'user', content: [{ type: 'text', text: buildUserPrompt(files, patch, staged, examples) }] },
     ];
     // A stream can come back empty when the model spent the whole output budget
-    // on reasoning and hit the token cap before writing anything. Retry once
-    // with a bigger budget instead of failing on the first empty stream.
-    let attempt = await runGeneration(llm, route, messages, MAX_TOKENS);
-    let cleaned = cleanMessage(attempt.text);
-    if (cleaned === '' && attempt.failure === '') {
-        attempt = await runGeneration(llm, route, messages, RETRY_MAX_TOKENS);
-        cleaned = cleanMessage(attempt.text);
+    // on reasoning and hit the token cap — retry with a bigger budget. A
+    // transient connection failure gets one retry at the same budget.
+    let attempt = { text: '', failure: '' };
+    let cleaned = '';
+    for (const maxTokens of [MAX_TOKENS, RETRY_MAX_TOKENS]) {
+        for (let t = 0; t < 2; t++) {
+            try {
+                attempt = await runGeneration(llm, route, messages, maxTokens);
+            }
+            catch (error) {
+                const raw = error instanceof Error ? error.message : String(error);
+                if (t === 0 && isTransientFailure(raw)) {
+                    await sleep(600);
+                    continue;
+                }
+                throw error;
+            }
+            cleaned = cleanMessage(attempt.text);
+            if (cleaned !== '' || attempt.failure === '')
+                break;
+            if (t === 0 && isTransientFailure(attempt.failure)) {
+                await sleep(600);
+                continue;
+            }
+            break;
+        }
+        if (cleaned !== '' || attempt.failure !== '')
+            break;
     }
     if (cleaned === '') {
         throw new GitError(attempt.failure === ''
@@ -254,6 +275,11 @@ function lowestEffort(efforts) {
     }
     return best;
 }
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Network blips and gateway hiccups from the provider: worth one retry. */
+function isTransientFailure(raw) {
+    return /connection error|connect error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|fetch failed|network|socket hang up|bad gateway|service unavailable|gateway timeout|\b502\b|\b503\b|\b504\b/i.test(raw);
+}
 /**
  * Prepare the call under the route's exact model, at the lowest advertised
  * reasoning effort: writing one line does not need the session's effort, and
@@ -299,6 +325,9 @@ function friendlyFailure(raw, route) {
     }
     if (/rate limit|429/i.test(raw)) {
         return `模型被限流，稍后再试（原始信息：${raw}）`;
+    }
+    if (isTransientFailure(raw)) {
+        return `连接模型服务失败（网络中断或服务暂时不稳定，已自动重试一次仍失败；原始信息：${raw}）`;
     }
     return raw;
 }
