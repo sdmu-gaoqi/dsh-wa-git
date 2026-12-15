@@ -16,7 +16,12 @@ import type { HostContext } from './host-context.js'
 import { GitError, gitOrThrow } from './git.js'
 
 const MAX_DIFF_CHARS = 12_000
-const MAX_TOKENS = 400
+// The output budget also pays for reasoning tokens, so a reasoning model can
+// burn a small cap thinking and emit no text at all. 2k for the first try,
+// and one retry at 4k when the first stream came back empty.
+const MAX_TOKENS = 2_048
+const RETRY_MAX_TOKENS = 4_096
+const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
 export interface ModelRoute {
   provider: string
@@ -201,10 +206,47 @@ export async function generateCommitMessage(
   // `system` is its own top-level option — putting a system message inside
   // `messages` gets it dropped by the adapter, which is why the first attempt
   // produced no text at all.
-  const messages = [
+  const messages: RequestMessage[] = [
     { role: 'user', content: [{ type: 'text', text: buildUserPrompt(files, patch, staged, examples) }] },
   ]
 
+  // A stream can come back empty when the model spent the whole output budget
+  // on reasoning and hit the token cap before writing anything. Retry once
+  // with a bigger budget instead of failing on the first empty stream.
+  let attempt = await runGeneration(llm, route, messages, MAX_TOKENS)
+  let cleaned = cleanMessage(attempt.text)
+  if (cleaned === '' && attempt.failure === '') {
+    attempt = await runGeneration(llm, route, messages, RETRY_MAX_TOKENS)
+    cleaned = cleanMessage(attempt.text)
+  }
+
+  if (cleaned === '') {
+    throw new GitError(
+      attempt.failure === ''
+        ? `模型（${route.provider}/${route.model}）没有返回文本，可能只产出了 reasoning 或被上限截断（已加大额度重试一次仍无结果）`
+        : `生成提交消息失败：${friendlyFailure(attempt.failure, route)}`,
+      502,
+    )
+  }
+  // Last-resort guarantee: even if the model ignored the format rules, the
+  // subject still carries a Conventional Commits type so history stays uniform.
+  const message = ensureConventional(cleaned, examples)
+  return { message, provider: route.provider, model: route.model }
+}
+
+interface GenerationAttempt {
+  text: string
+  failure: string
+}
+
+type RequestMessage = { role: 'user'; content: Array<{ type: 'text'; text: string }> }
+
+async function runGeneration(
+  llm: LlmService,
+  route: ModelRoute,
+  messages: RequestMessage[],
+  maxTokens: number,
+): Promise<GenerationAttempt> {
   let options: Record<string, unknown>
   let stream: (options: Record<string, unknown>) => AsyncIterable<LlmChunk>
   if (typeof llm.prepareCall === 'function') {
@@ -212,7 +254,7 @@ export async function generateCommitMessage(
     try {
       // prepareCall resolves the route and validates credentials, so the
       // "no API key" / "no adapter" failures surface HERE, not in the stream.
-      call = await prepareWithRoute(llm, route)
+      call = await prepareWithRoute(llm, route, maxTokens)
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error)
       throw new GitError(`生成提交消息失败：${friendlyFailure(raw, route)}`, 502)
@@ -223,14 +265,9 @@ export async function generateCommitMessage(
     options = { messages, system: SYSTEM_PROMPT, ...call.config }
   } else if (typeof llm.stream === 'function') {
     stream = llm.stream
-    options = {
-      messages,
-      system: SYSTEM_PROMPT,
-      provider: route.provider,
-      model: route.model,
-      maxTokens: MAX_TOKENS,
-      ...route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort },
-    }
+    // No reasoningEffort here: this is a one-line task, and the session's
+    // effort (often high) is what starves the answer of output tokens.
+    options = { messages, system: SYSTEM_PROMPT, provider: route.provider, model: route.model, maxTokens }
   } else {
     throw new GitError('模型服务不提供 stream()', 503)
   }
@@ -261,20 +298,7 @@ export async function generateCommitMessage(
     const raw = error instanceof Error ? error.message : String(error)
     throw new GitError(`生成提交消息失败：${friendlyFailure(raw, route)}`, 502)
   }
-
-  const cleaned = cleanMessage(text)
-  if (cleaned === '') {
-    throw new GitError(
-      failure === ''
-        ? `模型（${route.provider}/${route.model}）没有返回文本，可能只产出了 reasoning 或被上限截断`
-        : `生成提交消息失败：${friendlyFailure(failure, route)}`,
-      502,
-    )
-  }
-  // Last-resort guarantee: even if the model ignored the format rules, the
-  // subject still carries a Conventional Commits type so history stays uniform.
-  const message = ensureConventional(cleaned, examples)
-  return { message, provider: route.provider, model: route.model }
+  return { text, failure }
 }
 
 interface LlmChunk {
@@ -296,29 +320,60 @@ interface PreparedCall {
   stream: (options: Record<string, unknown>) => AsyncIterable<LlmChunk>
 }
 
+interface CallControls {
+  reasoningEffort?: string
+  maxTokens?: number
+  temperature?: number
+  stop?: string[]
+}
+
+interface PreparedModelInfo {
+  reasoning?: { efforts?: readonly { id: string }[] }
+}
+
+type ConfigureCall = (controls: CallControls, model: PreparedModelInfo) => CallControls
+
 interface LlmService {
-  prepareCall?: (config: ModelRoute & { maxTokens?: number }, signal?: AbortSignal) => Promise<PreparedCall>
+  prepareCall?: (
+    config: ModelRoute & { maxTokens?: number },
+    signal?: AbortSignal,
+    configure?: ConfigureCall,
+  ) => Promise<PreparedCall>
   stream?: (options: Record<string, unknown>) => AsyncIterable<LlmChunk>
 }
 
-/**
- * Prepare the call under the route's exact model. An effort the adapter does not
- * advertise is refused, and the model's own default still works, so retry once.
- */
-async function prepareWithRoute(llm: LlmService, route: ModelRoute): Promise<PreparedCall> {
-  if (llm.prepareCall === undefined) throw new GitError('模型服务不提供 prepareCall()', 503)
-  const config: ModelRoute & { maxTokens?: number } = {
-    provider: route.provider,
-    model: route.model,
-    maxTokens: MAX_TOKENS,
+function lowestEffort(efforts: readonly { id: string }[] | undefined): string | undefined {
+  if (!Array.isArray(efforts)) return undefined
+  let best: string | undefined
+  let bestRank = EFFORT_ORDER.length
+  for (const effort of efforts) {
+    const rank = EFFORT_ORDER.indexOf(effort.id.toLowerCase())
+    if (rank >= 0 && rank < bestRank) {
+      best = effort.id
+      bestRank = rank
+    }
   }
-  if (route.reasoningEffort === undefined) return await llm.prepareCall(config, undefined)
+  return best
+}
+
+/**
+ * Prepare the call under the route's exact model, at the lowest advertised
+ * reasoning effort: writing one line does not need the session's effort, and
+ * a high effort is what eats the output budget. If the adapter still refuses
+ * the effort, fall back to the model's own default.
+ */
+async function prepareWithRoute(llm: LlmService, route: ModelRoute, maxTokens: number): Promise<PreparedCall> {
+  if (llm.prepareCall === undefined) throw new GitError('模型服务不提供 prepareCall()', 503)
+  const configure: ConfigureCall = (controls, model) => {
+    const effort = lowestEffort(model.reasoning?.efforts)
+    return { ...controls, maxTokens, ...(effort === undefined ? {} : { reasoningEffort: effort }) }
+  }
   try {
-    return await llm.prepareCall({ ...config, reasoningEffort: route.reasoningEffort }, undefined)
+    return await llm.prepareCall({ provider: route.provider, model: route.model }, undefined, configure)
   } catch (error) {
     const raw = error instanceof Error ? error.message : String(error)
     if (!/reasoning effort/i.test(raw)) throw error
-    return await llm.prepareCall(config, undefined)
+    return await llm.prepareCall({ provider: route.provider, model: route.model, maxTokens }, undefined)
   }
 }
 

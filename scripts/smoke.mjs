@@ -622,6 +622,36 @@ async function testHost() {
   assert.equal(preparedCalls[0].temperature, 0.2, 'prepared config is forwarded')
   ok('prepareCall 的 config 会透传给 stream')
 
+  // The configure callback must pick the lowest advertised reasoning effort
+  // (a session's high effort starves the answer) with a budget above 400.
+  const effortCalls = []
+  ctx.get = ((original) => (name) => {
+    if (name !== 'llm') return original(name)
+    return {
+      prepareCall: async (config, signal, configure) => {
+        const controls = configure({}, { reasoning: { efforts: [{ id: 'high' }, { id: 'medium' }, { id: 'low' }] } })
+        effortCalls.push(controls)
+        return {
+          config: { provider: 'fake-provider', model: 'fake-model', ...controls },
+          stream: async function* () {
+            yield { type: 'text-delta', text: 'feat: 选最低 reasoning 档' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        }
+      },
+    }
+  })(ctx.get)
+  const genEffort = await callRoute(route.handler, {
+    method: 'POST',
+    url: '/wagq-git/api/generate-message',
+    body: { cwd: dir, sessionId: 'session-1' },
+  })
+  assert.equal(genEffort.status, 200, genEffort.text)
+  assert.equal(effortCalls.length, 1)
+  assert.equal(effortCalls[0].reasoningEffort, 'low', 'lowest advertised effort wins')
+  assert.ok(effortCalls[0].maxTokens >= 2048, `output budget raised, got ${effortCalls[0].maxTokens}`)
+  ok('prepareCall 选最低 reasoning 档并放宽输出预算')
+
   // If the model ignores the format, the subject still gets a Conventional
   // Commits type automatically (inferred from the wording).
   ctx.get = ((original) => (name) => {
@@ -664,6 +694,35 @@ async function testHost() {
   assert.equal(genEmpty.status, 502, genEmpty.text)
   assert.match(genEmpty.json.error, /没有返回文本/)
   ok('模型返回空内容 → 502 而不是空提交消息')
+
+  // First stream burns the budget on reasoning and stops at max-tokens with
+  // no text; the retry with a larger budget must succeed.
+  const retryCalls = []
+  ctx.get = ((original) => (name) => {
+    if (name !== 'llm') return original(name)
+    return {
+      stream: async function* (options) {
+        retryCalls.push(options)
+        if (retryCalls.length === 1) {
+          yield { type: 'reasoning-delta', text: 'thinking…' }
+          yield { type: 'finish', reason: { kind: 'max-tokens' } }
+        } else {
+          yield { type: 'text-delta', text: 'fix: 重试后生成成功' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      },
+    }
+  })(ctx.get)
+  const genRetry = await callRoute(route.handler, {
+    method: 'POST',
+    url: '/wagq-git/api/generate-message',
+    body: { cwd: dir, sessionId: 'session-1' },
+  })
+  assert.equal(genRetry.status, 200, genRetry.text)
+  assert.equal(genRetry.json.message, 'fix: 重试后生成成功')
+  assert.equal(retryCalls.length, 2, 'empty first stream is retried once')
+  assert.ok(retryCalls[1].maxTokens > retryCalls[0].maxTokens, 'retry raises the output budget')
+  ok('首轮只产出 reasoning 被截断时加大预算重试')
 
   // A provider failure inside the stream must surface its own message.
   ctx.get = ((original) => (name) => {
